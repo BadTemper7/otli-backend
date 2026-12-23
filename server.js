@@ -14,11 +14,9 @@ const mongoose = require("mongoose");
 mongoose.set("bufferCommands", false);
 const cors = require("cors");
 const { createCorsPolicy } = require("./config/cors.js");
-const path = require("path");
 const {
-  ensureDocumentsRoot,
+  initializeStorage,
   getDocumentsStorageStatus,
-  DOCUMENTS_ROOT,
 } = require("./utils/localFileStorage.js");
 
 const app = express();
@@ -30,6 +28,11 @@ const { createApiErrorHandler } = require("./middleware/apiErrorResponse.js");
 // Apply one CORS policy to HTTP requests and Socket.IO. In local
 // development any origin is allowed; other modes use an exact allowlist.
 const corsPolicy = createCorsPolicy();
+app.disable("x-powered-by");
+// Trust only the configured immediate reverse proxy; never trust arbitrary hops.
+if (process.env.TRUST_PROXY === "loopback") app.set("trust proxy", "loopback");
+app.use(require("helmet")({ contentSecurityPolicy: false, crossOriginResourcePolicy: { policy: "same-origin" }, strictTransportSecurity: process.env.NODE_ENV === "production" ? { maxAge: 31536000 } : false }));
+app.use((_req, res, next) => { res.setHeader("Cache-Control", "private, no-store, max-age=0"); next(); });
 app.use(cors(corsPolicy.corsOptions));
 app.use(createApiDiagnostics({ getDatabaseState: () => mongoose.connection.readyState }));
 app.use(express.json());
@@ -38,56 +41,12 @@ app.use(express.urlencoded({ extended: true }));
 // /api/test remains accessible to distinguish backend availability from DB health.
 app.use("/api", createDatabaseAvailability(() => mongoose.connection.readyState));
 
-// Local document storage. Client folders are created automatically on upload.
-// Storage is initialized again during server bootstrap before accepting requests.
-app.use(
-  "/documents",
-  express.static(DOCUMENTS_ROOT, {
-    dotfiles: "deny",
-    index: false,
-    fallthrough: true,
-    maxAge: 0,
-    setHeaders: (res) => {
-      res.setHeader("Cache-Control", "private, no-store, max-age=0");
-      res.setHeader("X-Robots-Tag", "noindex, nofollow, noarchive");
-      res.setHeader("X-Content-Type-Options", "nosniff");
-    },
-  }),
-);
+// Historical document URLs remain database references only. No public file serving.
+app.use("/documents", (_req, res) => res.status(404).json({ success: false, message: "Use the authenticated document viewer." }));
 
 // MongoDB Connection
 const MONGODB_URI =
   process.env.MONGODB_URI || "mongodb://localhost:27017/testdb";
-
-// ==================== MODELS ====================
-
-// User Schema
-const userSchema = new mongoose.Schema({
-  name: {
-    type: String,
-    required: true,
-    trim: true,
-  },
-  email: {
-    type: String,
-    required: true,
-    unique: true,
-    lowercase: true,
-    trim: true,
-  },
-  age: {
-    type: Number,
-    min: 0,
-  },
-  createdAt: {
-    type: Date,
-    default: Date.now,
-  },
-});
-
-const User = mongoose.model("TestUser", userSchema);
-
-// ==================== ROUTES ====================
 
 // Health Check (Important for Hostinger)
 app.get("/", (req, res) => {
@@ -126,124 +85,6 @@ app.get("/health/database", async (_req, res) => {
   });
 });
 
-// ===== User Routes =====
-
-// Create a new user
-app.post("/api/users", async (req, res) => {
-  try {
-    const { name, email, age } = req.body;
-
-    // Validation
-    if (!name || !email) {
-      return res.status(400).json({
-        error: "Name and email are required",
-      });
-    }
-
-    const user = new User({ name, email, age });
-    await user.save();
-
-    res.status(201).json({
-      success: true,
-      message: "User created successfully",
-      user,
-    });
-  } catch (error) {
-    if (error.code === 11000) {
-      return res.status(400).json({
-        error: "Email already exists",
-      });
-    }
-    res.status(500).json({
-      error: error.message,
-    });
-  }
-});
-
-// Get all users
-app.get("/api/users", async (req, res) => {
-  try {
-    const users = await User.find().sort({ createdAt: -1 });
-    res.json({
-      success: true,
-      count: users.length,
-      users,
-    });
-  } catch (error) {
-    res.status(500).json({
-      error: error.message,
-    });
-  }
-});
-
-// Get a single user by ID
-app.get("/api/users/:id", async (req, res) => {
-  try {
-    const user = await User.findById(req.params.id);
-    if (!user) {
-      return res.status(404).json({
-        error: "User not found",
-      });
-    }
-    res.json({
-      success: true,
-      user,
-    });
-  } catch (error) {
-    res.status(500).json({
-      error: error.message,
-    });
-  }
-});
-
-// Update a user
-app.put("/api/users/:id", async (req, res) => {
-  try {
-    const { name, email, age } = req.body;
-    const user = await User.findByIdAndUpdate(
-      req.params.id,
-      { name, email, age },
-      { new: true, runValidators: true },
-    );
-
-    if (!user) {
-      return res.status(404).json({
-        error: "User not found",
-      });
-    }
-
-    res.json({
-      success: true,
-      message: "User updated successfully",
-      user,
-    });
-  } catch (error) {
-    res.status(500).json({
-      error: error.message,
-    });
-  }
-});
-
-// Delete a user
-app.delete("/api/users/:id", async (req, res) => {
-  try {
-    const user = await User.findByIdAndDelete(req.params.id);
-    if (!user) {
-      return res.status(404).json({
-        error: "User not found",
-      });
-    }
-    res.json({
-      success: true,
-      message: "User deleted successfully",
-    });
-  } catch (error) {
-    res.status(500).json({
-      error: error.message,
-    });
-  }
-});
-
 // ===== Test Route =====
 app.get("/api/test", (req, res) => {
   res.json({
@@ -251,11 +92,6 @@ app.get("/api/test", (req, res) => {
     endpoints: [
       { method: "GET", path: "/" },
       { method: "GET", path: "/health" },
-      { method: "GET", path: "/api/users" },
-      { method: "POST", path: "/api/users" },
-      { method: "GET", path: "/api/users/:id" },
-      { method: "PUT", path: "/api/users/:id" },
-      { method: "DELETE", path: "/api/users/:id" },
       { method: "GET", path: "/api/test" },
     ],
   });
@@ -275,6 +111,7 @@ const asyncHandler = require("./utils/asyncHandler.js").default;
 app.use("/api/auth", authRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/client", clientRoutes);
+app.use("/api/documents", require("./routes/documentRoutes.js"));
 
 app.get(
   "/api/bookings/status/:bookingNumber",
@@ -347,14 +184,14 @@ const dbConnector = createDatabaseConnector({
 // MongoDB-dependent endpoints return an explicit 503 until Atlas is ready.
 // A transient Atlas connection failure no longer terminates Express.
 const startServer = () => {
-  httpServer.listen(PORT, () => {
+  httpServer.listen(PORT, process.env.HOST || "0.0.0.0", () => {
     console.info(`[startup] HTTP listening port=${PORT} env=${process.env.NODE_ENV || "development"}`);
     console.info(`[startup] API probe: http://localhost:${PORT}/api/test`);
     if (!process.env.JWT_SECRET) {
       console.error("[startup] JWT_SECRET is not configured; authentication cannot work.");
     }
-    void ensureDocumentsRoot()
-      .then(() => console.info("[storage] Documents directory ready"))
+    void initializeStorage()
+      .then(() => console.info("[storage] Document storage ready"))
       .catch((error) => console.warn(`[storage] Documents unavailable type=${error?.name || "Error"}`));
 
     if (process.env.NODE_ENV === "production" && !process.env.MONGODB_URI) {

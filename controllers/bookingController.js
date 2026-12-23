@@ -913,6 +913,7 @@ const addHistory = (booking, { status = booking.status, billingStatus = booking.
 const populateBooking = (query) => {
     return query
         .populate("client", "name email companyName phoneNumber")
+        .populate("yard", "name code address")
         .populate("assignedArea", "name code isCongestionArea")
         .populate("assignedBlock", "name code teuSlots occupiedSlots bayCount rowCount tierCount containerSize")
         .populate("approvedBy", "name")
@@ -961,6 +962,7 @@ const safeBooking = (booking) => {
     const totalPaidAmount = roundMoney(gateInPaymentTotal + gateOutPaymentTotal);
     return {
         id: String(doc._id),
+        yardId: yardIdOf(doc.yard), yardName: doc.yard?.name || "", yardCode: doc.yard?.code || "",
         client: client?._id ? String(client._id) : doc.client ? String(doc.client) : "",
         recordSource: doc.recordSource || "client_booking",
         legacyRegistrationNumber: doc.legacyRegistrationNumber || "",
@@ -1140,8 +1142,9 @@ const safeBooking = (booking) => {
         updatedAt: doc.updatedAt,
     };
 };
+const { persistBookingRequestAlerts } = require("../utils/bookingRealtime.js");
 const notifyClient = async (booking, title, message, details = [], options = {}) => {
-    const populated = booking.client?.email ? booking : await booking.populate("client", "name email companyName");
+    const populated = booking;
     const recipient = populated.client?._id || populated.client;
     if (!recipient)
         return;
@@ -1244,12 +1247,12 @@ const recalculateBlockOccupancy = async (blockId) => {
         occupiedSlots: Math.round(occupied * 100) / 100,
     });
 };
-const getYardSpaceAvailability = async (containerSize, { areaType = "regular", excludeBookingId = null } = {}) => {
+const getYardSpaceAvailability = async (containerSize, { areaType = "regular", excludeBookingId = null, yard = null } = {}) => {
     const blocks = await YardBlock_js_1.default.find({ status: "active" })
         .select("containerSize teuSlots status area")
-        .populate("area", "name code status isCongestionArea");
+        .populate("area", "name code status isCongestionArea yard");
     const eligibleBlocks = blocks.filter((block) => {
-        if (!block.area || block.area.status !== "active") return false;
+        if (!block.area || block.area.status !== "active" || !yardIdOf(yard) || yardIdOf(block.area.yard) !== yardIdOf(yard)) return false;
         const isCongestionArea = Boolean(block.area.isCongestionArea);
         if (areaType === "congestion") return isCongestionArea;
         if (areaType === "all") return true;
@@ -1280,10 +1283,12 @@ const getYardSpaceAvailability = async (containerSize, { areaType = "regular", e
         blockCount: eligibleBlocks.length,
     };
 };
-const resolveCongestionSurchargeOption = async (booking, { requireCongestionSpace = true } = {}) => {
+const resolveCongestionSurchargeOption = async (booking, { requireCongestionSpace = true, yard = booking.yard } = {}) => {
+    if (!yardIdOf(yard)) return { available: false, reason: "Select the destination yard first." };
     const regularYard = await getYardSpaceAvailability(booking.containerSize, {
         areaType: "regular",
         excludeBookingId: booking._id,
+        yard,
     });
     if (regularYard.hasAvailableSpace) {
         return { available: false, reason: "Regular yard space is still available.", regularYard };
@@ -1291,6 +1296,7 @@ const resolveCongestionSurchargeOption = async (booking, { requireCongestionSpac
     const congestionYard = await getYardSpaceAvailability(booking.containerSize, {
         areaType: "congestion",
         excludeBookingId: booking._id,
+        yard,
     });
     if (congestionYard.blockCount === 0) {
         return {
@@ -1342,7 +1348,7 @@ const resolveCongestionSurchargeOption = async (booking, { requireCongestionSpac
         },
     };
 };
-const validateYardAssignment = async ({ areaId, blockId, bay, row, tier, containerSize, bookingId }) => {
+const validateYardAssignment = async ({ areaId, blockId, bay, row, tier, containerSize, bookingId, yard, allowInitialAssignment = false, requestedYardId }) => {
     if (!areaId) {
         const error = new Error("Select yard area before approving the booking.");
         error.statusCode = 400;
@@ -1354,6 +1360,9 @@ const validateYardAssignment = async ({ areaId, blockId, bay, row, tier, contain
         error.statusCode = 404;
         throw error;
     }
+    const assignmentYard = allowInitialAssignment
+        ? await resolveApprovalYard({ requestedYardId, areaYard: area.yard, lockedYard: yard })
+        : (assertSameYard(yard, area.yard), null);
     if (area.status !== "active") {
         const error = new Error("Only active yard areas can be selected.");
         error.statusCode = 400;
@@ -1410,6 +1419,7 @@ const validateYardAssignment = async ({ areaId, blockId, bay, row, tier, contain
         throw error;
     }
     return {
+        yard: assignmentYard,
         area,
         block,
         bay: nextBay,
@@ -1549,6 +1559,7 @@ const createClientBooking = async (req, res) => {
         clientId: req.user._id,
     });
     const booking = await Booking_js_1.default.create({
+        yard: null, // Admin assigns the destination during pre-advice approval.
         client: req.user._id,
         bookingReference,
         containerNumber: normalizedContainer,
@@ -1585,9 +1596,11 @@ const createClientBooking = async (req, res) => {
         ],
     });
     await booking.populate("client", "name email companyName phoneNumber");
+    await booking.populate("yard", "name code address");
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:submitted", payload);
     (0, socket_js_1.emitToUser)(req.user._id, "booking:submitted", payload);
+    await persistBookingRequestAlerts("booking:submitted", booking);
     await notifyClient(booking, "Booking submitted for pre-advice review", "Your booking has been received and is now visible in the admin Pre-Advice module for verification.", [
         { label: "Container", value: booking.containerNumber },
         { label: "Container Size", value: `${booking.containerSize}ft` },
@@ -1657,6 +1670,7 @@ const resubmitClientBooking = async (req, res) => {
     booking.outDate = null;
     booking.clientRemarks = clientRemarks || "";
     booking.status = "pending_admin_approval";
+    booking.yard = null;
     booking.rejectionReason = "";
     booking.assignedArea = null;
     booking.assignedBlock = null;
@@ -1676,6 +1690,7 @@ const resubmitClientBooking = async (req, res) => {
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:resubmitted", payload);
     (0, socket_js_1.emitToUser)(req.user._id, "booking:resubmitted", payload);
+    await persistBookingRequestAlerts("booking:resubmitted", booking);
     (0, socket_js_1.emitToAdmins)("yard:slot_released", { bookingId: payload.id, previousBlockId });
     await notifyClient(booking, "Booking resubmitted", "Your booking has been resubmitted and is waiting for admin approval again.", [
         { label: "Container", value: booking.containerNumber },
@@ -1684,9 +1699,20 @@ const resubmitClientBooking = async (req, res) => {
     return res.json({ success: true, message: "Booking resubmitted. Please wait for admin approval.", booking: payload });
 };
 exports.resubmitClientBooking = resubmitClientBooking;
+const { clientBookingScope, summarizeClientBookings } = require("../services/clientWorkspace.js");
+const listClientYards = async (req, res) => {
+    const ids = await Booking_js_1.default.distinct("yard", { client: req.user._id, yard: { $ne: null } });
+    const yards = await require("../models/Yard.js").default.find({ _id: { $in: ids }, removedAt: null }).select("name code").sort({ name: 1 }).lean();
+    return res.json({ success: true, yards: yards.map(y => ({ id: String(y._id), name: y.name, code: y.code })) });
+};
+exports.listClientYards = listClientYards;
 const listClientBookings = async (req, res) => {
-    const bookings = await populateBooking(Booking_js_1.default.find({ client: req.user._id })).sort({ createdAt: -1 }).limit(300).lean();
-    return res.json({ success: true, bookings: bookings.map(safeBooking) });
+    const scope = clientBookingScope(req.user._id, req.query?.yardId);
+    const [bookings, groups] = await Promise.all([
+        populateBooking(Booking_js_1.default.find(scope)).sort({ createdAt: -1 }).limit(300).lean(),
+        Booking_js_1.default.aggregate([{ $match: scope }, { $group: { _id: { status: "$status", yard: { $ifNull: ["$yard", null] } }, count: { $sum: 1 } } }])
+    ]);
+    return res.json({ success: true, bookings: bookings.map(safeBooking), summary: summarizeClientBookings(groups), limit: 300 });
 };
 exports.listClientBookings = listClientBookings;
 const getClientBooking = async (req, res) => {
@@ -1698,6 +1724,7 @@ const getClientBooking = async (req, res) => {
 };
 exports.getClientBooking = getClientBooking;
 const { buildAdminBookingQuery } = require("../services/adminListFilters.js");
+const { bookingYardScope, yardIdOf, resolveNewYard, resolveApprovalYard, assertSameYard } = require("../services/yardScope.js");
 const listAdminBookings = async (req, res) => {
     const query = buildAdminBookingQuery(req.query);
     const page = Math.max(Number(req.query.page) || 1, 1);
@@ -1832,6 +1859,11 @@ const deleteBooking = async (req, res) => {
     (0, socket_js_1.emitToAdmins)("yard:slot_released", payload);
     if (clientId)
         (0, socket_js_1.emitToUser)(clientId, "booking:deleted", payload);
+    if (clientId) await (0, notificationService_js_1.createClientNotification)({
+        recipient: clientId, type: "booking", title: "Booking removed",
+        message: "An admin removed your booking. Contact OTLI if you need assistance.",
+        bookingReference, containerNumber: booking.containerNumber || "", actionPath: "/booking-history",
+    });
 
     return res.json({ success: true, message: `Booking ${bookingReference} deleted successfully.`, booking: payload });
 };
@@ -1843,21 +1875,14 @@ const approveBooking = async (req, res) => {
     if (!["pending_admin_approval", "rejected", "approved_area_assigned"].includes(booking.status)) {
         return res.status(400).json({ success: false, message: `Booking cannot be approved from ${booking.status}.` });
     }
-    let plan;
-    try {
-        plan = await validateYardAssignment({
-            areaId: req.body.areaId,
-            blockId: req.body.blockId,
-            bay: req.body.bay,
-            row: req.body.row,
-            tier: req.body.tier,
-            containerSize: booking.containerSize,
-            bookingId: booking._id,
-        });
+    if (booking.status === "approved_area_assigned" && !yardIdOf(booking.yard)) {
+        return res.status(409).json({ success: false, message: "Existing approved booking has no yard. Complete the yard migration first." });
     }
-    catch (error) {
-        return handleValidationError(error, res);
-    }
+    // Pre-Advice selects only the receiving yard. Physical slots are assigned
+    // after Gate-In, exclusively through Storage Monitoring.
+    if (booking.status === "approved_area_assigned") return res.status(409).json({ success:false, message:"This booking is already approved. Use Storage Monitoring after Gate-In." });
+    if (req.body?.areaId || req.body?.blockId) return res.status(400).json({success:false,message:"Assign the block and slot in Storage Monitoring after Gate-In."});
+    const receivingYard = await resolveNewYard(req.body?.yardId || yardIdOf(booking.yard));
     const previousBlockId = booking.assignedBlock ? String(booking.assignedBlock) : "";
     if (!booking.bookingNumber) {
         booking.bookingNumber = await (0, bookingNumber_js_1.buildBookingNumber)();
@@ -1867,98 +1892,50 @@ const approveBooking = async (req, res) => {
     booking.rejectionReason = "";
     booking.approvedAt = new Date();
     booking.approvedBy = req.user._id;
-    booking.assignedArea = plan.area._id;
-    booking.assignedBlock = plan.block._id;
-    booking.assignedBay = plan.bay;
-    booking.assignedRow = plan.row;
-    booking.assignedTier = plan.tier;
-    booking.assignedSlotNumber = plan.slotNumber;
-    booking.assignedAt = new Date();
-    booking.assignedBy = req.user._id;
+    booking.yard = receivingYard._id;
+    booking.assignedArea = null;
+    booking.assignedBlock = null;
+    booking.assignedBay = 1;
+    booking.assignedRow = 1;
+    booking.assignedTier = 1;
+    booking.assignedSlotNumber = "";
+    booking.assignedAt = null;
+    booking.assignedBy = null;
+    booking.storageMonitoringAssigned = false;
     booking.storageStartDate = booking.storageStartDate || booking.inDate || booking.expectedArrivalDate || booking.approvedAt;
     const requestedLoloPaymentStage = String(req.body.loloPaymentStage || "gate_out").trim().toLowerCase();
     if (!["gate_in", "gate_out"].includes(requestedLoloPaymentStage)) {
         return res.status(400).json({ success: false, message: "LOLO payment collection must be set to Gate-In or Gate-Out." });
     }
     booking.loloPaymentStage = requestedLoloPaymentStage;
-    const assignedToCongestionArea = Boolean(plan.area.isCongestionArea);
-    let congestionOption = null;
-    if (assignedToCongestionArea) {
-        congestionOption = await resolveCongestionSurchargeOption(booking, { requireCongestionSpace: false });
-        if (!congestionOption.available || !congestionOption.rate) {
-            return res.status(400).json({
-                success: false,
-                message: congestionOption.reason || "Congestion surcharge is not available for this booking.",
-            });
-        }
-        const existingCongestionCharge = (booking.additionalBillingCharges || []).find((item) => item.source === "congestion_surcharge");
-        if (existingCongestionCharge) {
-            existingCongestionCharge.rate = congestionOption.rate.id;
-            existingCongestionCharge.chargeCode = congestionOption.rate.chargeCode;
-            existingCongestionCharge.description = congestionOption.rate.description || "Congestion Surcharge";
-            existingCongestionCharge.quantity = 1;
-            existingCongestionCharge.rateAmount = congestionOption.rate.rateAmount;
-            existingCongestionCharge.amount = congestionOption.rate.rateAmount;
-            existingCongestionCharge.notes = "Automatically applied during pre-advice assignment to the designated congestion area.";
-            existingCongestionCharge.addedBy = req.user._id;
-            existingCongestionCharge.addedAt = new Date();
-        }
-        else {
-            booking.additionalBillingCharges.push({
-                rate: congestionOption.rate.id,
-                chargeCode: congestionOption.rate.chargeCode,
-                source: "congestion_surcharge",
-                description: congestionOption.rate.description || "Congestion Surcharge",
-                quantity: 1,
-                rateAmount: congestionOption.rate.rateAmount,
-                amount: congestionOption.rate.rateAmount,
-                notes: "Automatically applied during pre-advice assignment to the designated congestion area.",
-                addedBy: req.user._id,
-                addedAt: new Date(),
-            });
-        }
-    }
-    else {
-        booking.additionalBillingCharges = (booking.additionalBillingCharges || []).filter((item) => item.source !== "congestion_surcharge");
-    }
     const billingResult = await (0, exports.computeBookingBilling)(booking, { persist: true, phase: "gate_in" });
-    addHistory(booking, {
-        remarks: booking.loloPaymentStage === "gate_out"
-            ? `Booking approved and assigned to ${assignedToCongestionArea ? "the designated congestion area" : "a regular yard area"}. LOLO collection is deferred to Gate-Out. Storage, congestion, and other charges are also payable only at Gate-Out.`
-            : billingResult.hasMatchedRates
-                ? `Booking approved and assigned to ${assignedToCongestionArea ? "the designated congestion area" : "a regular yard area"}. Gate-In LOLO billing is PHP ${billingResult.total.toLocaleString()}. Storage, congestion, and other charges will be computed and collected during Gate-Out.`
-                : `Booking approved and assigned to ${assignedToCongestionArea ? "the designated congestion area" : "a regular yard area"}. Configure matching active Lift On and Lift Off rates before Gate-In payment and approval. Storage and other charges remain payable only at Gate-Out.`,
-        changedBy: req.user._id,
-    });
+    addHistory(booking, { remarks: `Booking approved for ${receivingYard.name}. Block and slot assignment will follow Gate-In in Storage Monitoring. LOLO collection: ${booking.loloPaymentStage}.`, changedBy: req.user._id });
     await booking.save();
-    await recalculateBlockOccupancy(plan.block._id);
-    if (previousBlockId && previousBlockId !== String(plan.block._id))
-        await recalculateBlockOccupancy(previousBlockId);
+    if (previousBlockId) await recalculateBlockOccupancy(previousBlockId);
     await booking.populate("client", "name email companyName phoneNumber");
+    await booking.populate("yard", "name code address");
     await booking.populate("assignedArea", "name code isCongestionArea");
     await booking.populate("assignedBlock", "name code teuSlots occupiedSlots bayCount rowCount tierCount containerSize");
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:approved", payload);
-    (0, socket_js_1.emitToAdmins)("yard:slot_reserved", payload);
     (0, socket_js_1.emitToAdmins)("inventory:updated", payload);
     (0, socket_js_1.emitToUser)(booking.client?._id || booking.client, "booking:approved", payload);
     await notifyClient(booking, "Booking approved and QR generated", booking.loloPaymentStage === "gate_in"
-        ? "Your booking was approved. A booking number and QR value have been generated. Your Lift On / Lift Off payment must be completed at Gate-In before the container can proceed."
-        : "Your booking was approved. A booking number and QR value have been generated. Use the tracking page to view the latest status.", [
+        ? `Your booking was approved for ${payload.yardName || "the assigned yard"}. A booking number and QR value have been generated. Your Lift On / Lift Off payment must be completed at Gate-In before the container can proceed.`
+        : `Your booking was approved for ${payload.yardName || "the assigned yard"}. A booking number and QR value have been generated. Use the tracking page to view the latest status.`, [
         { label: "Booking Number", value: booking.bookingNumber },
         { label: "Container", value: booking.containerNumber },
         { label: "Driver", value: booking.driverName },
         { label: "Truck Plate", value: booking.truckPlateNumber },
-        { label: "Assigned Area", value: payload.assignedAreaName },
-        { label: "Slot", value: payload.assignedSlotNumber },
+        { label: "Assigned Yard", value: payload.yardName },
         { label: "Tracking Page", value: getBookingTrackingUrl(booking.bookingNumber) },
     ], {
         qrCodeValue: booking.qrCodeValue,
         trackingUrl: getBookingTrackingUrl(booking.bookingNumber),
     });
     return res.json({ success: true, message: booking.loloPaymentStage === "gate_out"
-        ? "Booking approved and yard area assigned. LOLO payment will be collected at Gate-Out."
-        : "Booking approved, yard area assigned, and Gate-In LOLO billing initialized.", booking: payload });
+        ? "Booking approved for the receiving yard. LOLO payment will be collected at Gate-Out."
+        : "Booking approved for the receiving yard and Gate-In LOLO billing initialized.", booking: payload });
 };
 exports.approveBooking = approveBooking;
 const rejectBooking = async (req, res) => {
@@ -2055,6 +2032,7 @@ const updateBookingGateInDetails = async (req, res) => {
                 tier: booking.assignedTier,
                 containerSize: requestedContainerSize,
                 bookingId: booking._id,
+            yard: booking.yard,
             });
         }
     }
@@ -2172,10 +2150,10 @@ const approveBookingGateIn = async (req, res) => {
     if (!booking)
         return res.status(404).json({ success: false, message: "Booking not found." });
     if (booking.status !== "approved_area_assigned") {
-        return res.status(400).json({ success: false, message: "Only approved bookings with assigned area can be approved for Gate-In." });
+        return res.status(400).json({ success: false, message: "Only approved bookings can be approved for Gate-In." });
     }
-    if (!booking.assignedArea || !booking.assignedBlock) {
-        return res.status(400).json({ success: false, message: "Booking has no assigned yard area." });
+    if (!yardIdOf(booking.yard)) {
+        return res.status(400).json({ success: false, message: "Booking has no approved receiving yard." });
     }
     const loloPaymentStage = getLoloPaymentStage(booking);
     let gateInBillingResult = null;
@@ -2414,7 +2392,15 @@ exports.updateBookingBillingOperation = updateBookingRateClassification;
 const getBookingCongestionSurchargeOption = async (req, res) => {
     const booking = await Booking_js_1.default.findById(req.params.id);
     if (!booking) return res.status(404).json({ success: false, message: "Booking not found." });
-    const option = await resolveCongestionSurchargeOption(booking);
+    let yard = booking.yard;
+    if (req.query?.yardId) {
+        try {
+            const selectedYard = await resolveNewYard(req.query.yardId);
+            if (!["pending_admin_approval", "rejected"].includes(booking.status)) assertSameYard(booking.yard, selectedYard._id);
+            yard = selectedYard._id;
+        } catch (error) { return handleValidationError(error, res); }
+    }
+    const option = await resolveCongestionSurchargeOption(booking, { yard });
     return res.json({ success: true, option });
 };
 exports.getBookingCongestionSurchargeOption = getBookingCongestionSurchargeOption;
@@ -2681,6 +2667,7 @@ const submitBookingPayment = async (req, res) => {
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:payment_submitted", payload);
     (0, socket_js_1.emitToUser)(req.user._id, "booking:payment_submitted", payload);
+    await persistBookingRequestAlerts("booking:payment_submitted", booking);
     await notifyClient(booking, `${stageLabel} payment submitted`, "Your payment proof was submitted and is now under admin review.", [
         { label: "Reference Number", value: booking.paymentReferenceNumber },
         { label: "Amount", value: `PHP ${paymentBalanceDue.toLocaleString()}` },
@@ -3061,6 +3048,7 @@ const updateApprovedPaymentAmount = async (req, res) => {
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:payment_amount_updated", payload);
     (0, socket_js_1.emitToUser)(booking.client?._id || booking.client, "booking:payment_amount_updated", payload);
+    await notifyClient(booking, "Payment amount updated", "An admin corrected your approved payment amount. Please review the latest payment details in Booking History.");
     if (releaseReport) {
         (0, socket_js_1.emitToAdmins)("report:updated", {
             booking: payload,
@@ -3137,6 +3125,7 @@ const processBookingGateOutRequest = async ({ booking, req, res, requestedBy = "
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:gate_out_requested", payload);
     (0, socket_js_1.emitToUser)(clientUserId, "booking:gate_out_requested", payload);
+    if (requestedBy === "client") await persistBookingRequestAlerts("booking:gate_out_requested", booking);
     await notifyClient(
         booking,
         requestedBy === "admin" ? "Gate-out scheduled by yard administrator" : "Gate-out date submitted",
@@ -3192,6 +3181,7 @@ const cancelBooking = async (req, res) => {
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:cancelled", payload);
     (0, socket_js_1.emitToUser)(booking.client?._id || booking.client, "booking:cancelled", payload);
+    await notifyClient(booking, "Booking cancelled", "An admin cancelled your booking. Please review the booking details or contact OTLI.");
     return res.json({ success: true, message: "Booking cancelled.", booking: payload });
 };
 exports.cancelBooking = cancelBooking;
@@ -3314,6 +3304,7 @@ const requestGateOutReversal = async (req, res) => {
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:gate_out_reversal_requested", payload);
     (0, socket_js_1.emitToUser)(req.user._id, "booking:gate_out_reversal_requested", payload);
+    await persistBookingRequestAlerts("booking:gate_out_reversal_requested", booking);
     await notifyClient(booking, "Gate-Out reversal requested", "Your reversal request was submitted for admin review. The container remains blocked from release while the request is pending.", [
         { label: "Container", value: booking.containerNumber },
         { label: "Reason", value: reason },
@@ -3755,6 +3746,7 @@ const completeBookingGateOut = async (req, res) => {
     const releaseReport = await ReleaseReport_js_1.default.findOneAndUpdate({ booking: booking._id }, {
         $set: {
             reportNumber,
+            yard: booking.yard,
             client: booking.client,
             bookingReference: booking.bookingReference,
             bookingNumber: booking.bookingNumber || "",
@@ -3844,6 +3836,7 @@ const relocateBooking = async (req, res) => {
             tier: req.body.tier,
             containerSize: booking.containerSize,
             bookingId: booking._id,
+            yard: booking.yard,
         });
     }
     catch (error) {
@@ -3901,9 +3894,14 @@ const getPublicBookingByNumber = async (req, res) => {
     if (!booking) {
         return res.status(404).json({ success: false, message: "Booking number was not found." });
     }
+    const publicBooking = safeBooking(booking);
+    publicBooking.documents = [];
+    publicBooking.paymentProofs = [];
+    publicBooking.paymentTypeSnapshot = { ...publicBooking.paymentTypeSnapshot, qrUrl: "" };
+    publicBooking.paymentTransactions = publicBooking.paymentTransactions.map((transaction) => ({ ...transaction, proofs: [], paymentTypeSnapshot: { ...transaction.paymentTypeSnapshot, qrUrl: "" } }));
     return res.json({
         success: true,
-        booking: safeBooking(booking),
+        booking: publicBooking,
         trackingUrl: getBookingTrackingUrl(booking.bookingNumber || booking.bookingReference),
     });
 };
@@ -3911,6 +3909,7 @@ exports.getPublicBookingByNumber = getPublicBookingByNumber;
 const { bookingSummaryPipeline, normalizeBookingSummary } = require("../utils/adminMetrics.js");
 let bookingSummaryCache = { value: null, expires: 0, promise: null };
 const computeBookingSummary = ({ force = false } = {}) => {
+    if (require("../services/yardAccess.js").constrained()) return Booking_js_1.default.aggregate(bookingSummaryPipeline()).then(rows => normalizeBookingSummary(rows[0]));
     if (!force && bookingSummaryCache.value && bookingSummaryCache.expires > Date.now()) return Promise.resolve(bookingSummaryCache.value);
     if (bookingSummaryCache.promise) return bookingSummaryCache.promise;
     const promise = Booking_js_1.default.aggregate(bookingSummaryPipeline()).then((rows) => {
@@ -3925,7 +3924,8 @@ const computeBookingSummary = ({ force = false } = {}) => {
     return promise;
 };
 const getBookingSummary = async (req, res) => {
-    const summary = await computeBookingSummary({ force: String(req.query?.refreshSummary || "false") === "true" });
+    const scope = bookingYardScope(req.query?.yardId);
+    const summary = Object.hasOwn(scope, "yard") ? normalizeBookingSummary((await Booking_js_1.default.aggregate([{ $match: scope }, ...bookingSummaryPipeline()]))[0]) : await computeBookingSummary({ force: String(req.query?.refreshSummary || "false") === "true" });
     return res.json({ success: true, summary });
 };
 exports.getBookingSummary = getBookingSummary;

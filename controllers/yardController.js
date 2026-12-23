@@ -8,6 +8,7 @@ const YardArea_js_1 = __importDefault(require("../models/YardArea.js"));
 const YardBlock_js_1 = __importDefault(require("../models/YardBlock.js"));
 const Booking_js_1 = __importDefault(require("../models/Booking.js"));
 const socket_js_1 = require("../socket/socket.js");
+const { yardScope, yardIdOf, resolveNewYard, invalid } = require("../services/yardScope.js");
 const toNumber = (value, fallback = 0) => {
     const parsed = Number(value);
     return Number.isFinite(parsed) ? parsed : fallback;
@@ -62,6 +63,7 @@ const safeArea = (area, blockStats = null) => {
     const occupiedSlots = Number(blockStats?.occupiedSlots ?? doc.occupiedSlots ?? 0) || 0;
     return {
         id: String(doc._id),
+        yardId: yardIdOf(doc.yard), yardName: doc.yard?.name || "",
         name: doc.name,
         code: doc.code,
         lineCount: Number(doc.lineCount) || 1,
@@ -72,6 +74,7 @@ const safeArea = (area, blockStats = null) => {
         capacityUnit: getCapacityUnit(doc.containerSize),
         boxCount: (Number(doc.lineCount) || 1) * (Number(doc.rowCount) || 1) * (Number(doc.tierCount) || 1),
         capacityTeu,
+        utilizationCapacityTeu: doc.utilizationCapacityTeu ?? null,
         description: doc.description || "",
         isCongestionArea: Boolean(doc.isCongestionArea),
         status: doc.status,
@@ -92,6 +95,7 @@ const safeBlock = (block) => {
     return {
         id: String(doc._id),
         area: doc.area?._id ? String(doc.area._id) : String(doc.area),
+        yardId: yardIdOf(doc.area?.yard),
         areaName: doc.area?.name || "",
         areaCode: doc.area?.code || "",
         isCongestionArea: Boolean(doc.area?.isCongestionArea),
@@ -144,7 +148,7 @@ const createDefaultBlockForArea = async (area) => {
         status: area.status === "active" ? "active" : area.status === "maintenance" ? "maintenance" : "inactive",
         notes: "Internal location record created from the yard area for approval and slot tracking.",
     });
-    await block.populate("area", "name code isCongestionArea");
+    await block.populate("area", "name code isCongestionArea yard");
     const payload = safeBlock(block);
     (0, socket_js_1.emitToAdmins)("inventory:block_created", payload);
     (0, socket_js_1.emitToAdmins)("yard:block_created", payload);
@@ -171,7 +175,7 @@ const syncDefaultBlockWithArea = async (area) => {
     block.teuSlots = area.capacityTeu ? toPositiveNumber(area.capacityTeu, computedCapacity) : computedCapacity;
     block.status = area.status === "active" ? "active" : area.status === "maintenance" ? "maintenance" : "inactive";
     await block.save();
-    await block.populate("area", "name code isCongestionArea");
+    await block.populate("area", "name code isCongestionArea yard");
     const payload = safeBlock(block);
     (0, socket_js_1.emitToAdmins)("inventory:block_updated", payload);
     (0, socket_js_1.emitToAdmins)("yard:block_updated", payload);
@@ -194,8 +198,11 @@ const loadAreaStats = async () => {
     }, {});
 };
 const getYardSummary = async (req, res) => {
+    const scope = yardScope(req.query?.yardId);
+    const blockScope = scope.yard ? { area: { $in: await YardArea_js_1.default.distinct("_id", scope) } } : {};
     const [areaRows, blockRows] = await Promise.all([
         YardArea_js_1.default.aggregate([
+            { $match: scope },
             {
                 $group: {
                     _id: null,
@@ -219,6 +226,7 @@ const getYardSummary = async (req, res) => {
             },
         ]),
         YardBlock_js_1.default.aggregate([
+            { $match: blockScope },
             {
                 $group: {
                     _id: null,
@@ -253,7 +261,7 @@ const getYardSummary = async (req, res) => {
 };
 exports.getYardSummary = getYardSummary;
 const listYardAreas = async (req, res) => {
-    const areas = await YardArea_js_1.default.find().sort({ name: 1 }).lean();
+    const areas = await YardArea_js_1.default.find(yardScope(req.query?.yardId)).populate("yard", "name code").sort({ name: 1 }).lean();
     const statsByArea = await loadAreaStats();
     return res.json({
         success: true,
@@ -262,16 +270,16 @@ const listYardAreas = async (req, res) => {
 };
 exports.listYardAreas = listYardAreas;
 const listApprovalYardBlocks = async (req, res) => {
-    const areas = await YardArea_js_1.default.find().sort({ name: 1 });
+    const areas = await YardArea_js_1.default.find(yardScope(req.query?.yardId)).sort({ name: 1 });
     const areaLocations = [];
     for (const area of areas) {
         await syncDefaultBlockWithArea(area);
         let areaLocation = await YardBlock_js_1.default.findOne({ area: area._id })
-            .populate("area", "name code isCongestionArea")
+            .populate("area", "name code isCongestionArea yard")
             .sort({ code: 1, name: 1 });
         if (!areaLocation) {
             areaLocation = await createDefaultBlockForArea(area);
-            await areaLocation.populate("area", "name code isCongestionArea");
+            await areaLocation.populate("area", "name code isCongestionArea yard");
         }
         areaLocations.push(areaLocation);
     }
@@ -279,15 +287,17 @@ const listApprovalYardBlocks = async (req, res) => {
     return res.json({
         success: true,
         areas: areas.map((area) => safeArea(area, statsByArea[String(area._id)])),
-        blocks: areaLocations.map(safeBlock),
+        blocks: areaLocations.map((block) => ({ ...safeBlock(block), yardId: yardIdOf(areas.find((a) => String(a._id) === String(block.area?._id || block.area))?.yard) })),
     });
 };
 exports.listApprovalYardBlocks = listApprovalYardBlocks;
+const capacityLimit = raw => { if(raw==null||raw==="")return null; if(typeof raw!=="number"||!Number.isSafeInteger(raw)||raw<1)throw invalid("Area TEU capacity limit must be a positive whole number.");return raw; };
 const createYardArea = async (req, res) => {
     const { name, lineCount, rowCount, tierCount, containerSize, capacityTeu, description, isCongestionArea, status, color, code } = req.body;
     if (!name) {
         return res.status(400).json({ success: false, message: "Area name is required." });
     }
+    const yard = await resolveNewYard(req.body.yardId);
     const size = toContainerSize(containerSize, 20);
     const requestedLine = toPositiveNumber(lineCount, 1);
     const requestedRow = toPositiveNumber(rowCount, 1);
@@ -302,12 +312,13 @@ const createYardArea = async (req, res) => {
     const lineValue = dimensions.lineCount;
     const rowValue = dimensions.rowCount;
     const tierValue = dimensions.tierCount;
-    const areaCode = code ? String(code).toUpperCase().trim() : await makeUniqueAreaCode(name);
+    const areaCode = code ? String(code).toUpperCase().trim() : await makeUniqueAreaCode(`${yard.code}-${name}`);
     const exists = await YardArea_js_1.default.findOne({ code: areaCode });
     if (exists) {
         return res.status(409).json({ success: false, message: "Area code already exists." });
     }
     const area = await YardArea_js_1.default.create({
+        yard: yard._id,
         name,
         code: areaCode,
         lineCount: lineValue,
@@ -315,6 +326,7 @@ const createYardArea = async (req, res) => {
         tierCount: tierValue,
         containerSize: size,
         capacityTeu: dimensions.capacity,
+        utilizationCapacityTeu: capacityLimit(req.body.utilizationCapacityTeu),
         description,
         isCongestionArea: toBoolean(isCongestionArea, false),
         status: status || "active",
@@ -331,6 +343,7 @@ const updateYardArea = async (req, res) => {
     if (!area) {
         return res.status(404).json({ success: false, message: "Yard area not found." });
     }
+    if (req.body.yardId && yardIdOf(area.yard) !== String(req.body.yardId)) throw invalid("An existing area cannot be moved to another yard.", 409);
     const { name, code, lineCount, rowCount, tierCount, containerSize, capacityTeu, description, isCongestionArea, status, color } = req.body;
     if (code) {
         const normalizedCode = String(code).toUpperCase().trim();
@@ -360,6 +373,7 @@ const updateYardArea = async (req, res) => {
     area.rowCount = dimensions.rowCount;
     area.tierCount = dimensions.tierCount;
     area.capacityTeu = dimensions.capacity;
+    if(req.body.utilizationCapacityTeu!==undefined)area.utilizationCapacityTeu=capacityLimit(req.body.utilizationCapacityTeu);
     area.description = description ?? area.description;
     area.isCongestionArea = toBoolean(isCongestionArea, area.isCongestionArea);
     area.status = status ?? area.status;
@@ -411,7 +425,7 @@ const listYardBlocks = async (req, res) => {
     if (!area) {
         return res.status(404).json({ success: false, message: "Yard area not found." });
     }
-    let blocks = await YardBlock_js_1.default.find({ area: area._id }).populate("area", "name code isCongestionArea").sort({ code: 1, name: 1 });
+    let blocks = await YardBlock_js_1.default.find({ area: area._id }).populate("area", "name code isCongestionArea yard").sort({ code: 1, name: 1 });
     if (blocks.length === 0) {
         const defaultBlock = await createDefaultBlockForArea(area);
         blocks = [defaultBlock];
@@ -464,7 +478,7 @@ const createYardBlock = async (req, res) => {
         status: status || "active",
         notes,
     });
-    await block.populate("area", "name code isCongestionArea");
+    await block.populate("area", "name code isCongestionArea yard");
     const payload = safeBlock(block);
     (0, socket_js_1.emitToAdmins)("inventory:block_created", payload);
     (0, socket_js_1.emitToAdmins)("yard:block_created", payload);
@@ -518,7 +532,7 @@ const updateYardBlock = async (req, res) => {
     block.status = status ?? block.status;
     block.notes = notes ?? block.notes;
     await block.save();
-    await block.populate("area", "name code isCongestionArea");
+    await block.populate("area", "name code isCongestionArea yard");
     const payload = safeBlock(block);
     (0, socket_js_1.emitToAdmins)("inventory:block_updated", payload);
     (0, socket_js_1.emitToAdmins)("yard:block_updated", payload);

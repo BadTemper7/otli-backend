@@ -19,7 +19,10 @@
     "check:connections": "node scripts/check-three-projects.cjs",
     "email:monitoring-indexes": "node scripts/setup-email-monitoring-indexes.cjs",
     "test:operations": "node --test tests/operational-exports.test.cjs",
-    "audit:occupancy": "node scripts/audit-dashboard-occupancy.cjs"
+    "audit:occupancy": "node scripts/audit-dashboard-occupancy.cjs",
+    "migrate:documents": "node scripts/migrate-documents-r2.js",
+    "index:documents": "node scripts/create-document-indexes.js",
+    "test:documents": "node --test tests/private-documents.test.cjs"
   },
   "dependencies": {
     "bcryptjs": "2.4.3",

@@ -5,6 +5,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 const mongoose_1 = __importDefault(require("mongoose"));
 const gateInRecordSchema = new mongoose_1.default.Schema({
+    yard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true, immutable: true },
     preAdvice: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "PreAdvice", required: true, unique: true, index: true },
     client: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "User", required: true, index: true },
     gateInNumber: { type: String, required: true, unique: true, index: true },
@@ -21,4 +22,6 @@ const gateInRecordSchema = new mongoose_1.default.Schema({
     completedAt: { type: Date, default: Date.now },
     encodedBy: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "User", required: true },
 }, { timestamps: true });
+gateInRecordSchema.add({ unassignedFromYard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true } });
+require("../services/yardAccess.js").applyYardAccess(gateInRecordSchema);
 exports.default = mongoose_1.default.model("GateInRecord", gateInRecordSchema);

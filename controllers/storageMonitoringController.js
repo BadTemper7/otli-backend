@@ -12,7 +12,7 @@ const { loadStorageOccupancy } = require("../utils/storageOccupancy.js");
 const { listStoredContainers, loadVisualization } = require("./storageController.js");
 
 const API_VERSION = 6;
-const AREA_FIELDS = "name code lineCount rowCount tierCount containerSize capacityTeu description isCongestionArea status color createdAt updatedAt";
+const AREA_FIELDS = "yard name code lineCount rowCount tierCount containerSize capacityTeu description isCongestionArea status color createdAt updatedAt";
 const FILTER_BLOCK_FIELDS = "area name code teuSlots occupiedSlots";
 const MAP_BLOCK_FIELDS = "area name code blockType bayCount rowCount tierCount containerSize teuSlots occupiedSlots x y width height rotation sortOrder status notes";
 const validAreaId = (value) => typeof value === "string" && /^[a-f\d]{24}$/i.test(value);
@@ -28,7 +28,7 @@ const toArea = (area, stats = {}) => {
     const totalTeuSlots = numeric(stats.totalTeuSlots);
     const occupiedSlots = numeric(stats.occupiedSlots);
     return {
-        id: idOf(area._id), name: area.name, code: area.code,
+        id: idOf(area._id), name: area.name, code: area.code, yardId: idOf(area.yard), yardName: area.yard?.name || "",
         lineCount, bayCount: lineCount, rowCount, tierCount,
         containerSize: size, capacityUnit: size === 40 ? "FEU" : "TEU",
         capacityTeu: capacity, boxCount: lineCount * rowCount * tierCount,
@@ -74,6 +74,7 @@ const listStorageContainers = (req, res) => {
         ...req,
         query: {
             ...params,
+            membership: "assigned",
             visualizationOnly: "false",
             includeVisualization: "false",
             unpaginated: "false",
@@ -84,7 +85,7 @@ const listStorageContainers = (req, res) => {
 const listStorageYardAreas = async (_req, res) => {
     // Three bounded queries, in parallel. No container documents are returned.
     const [areaRows, blockRows, storageOccupancy] = await Promise.all([
-        YardArea.find().select(AREA_FIELDS).sort({ name: 1, _id: 1 }).lean(),
+        YardArea.find().select(AREA_FIELDS).populate("yard", "name code").sort({ name: 1, _id: 1 }).lean(),
         YardBlock.find().select(FILTER_BLOCK_FIELDS).sort({ area: 1, code: 1, _id: 1 }).lean(),
         loadStorageOccupancy(),
     ]);
@@ -151,8 +152,18 @@ const getStorageYardSlotMap = async (req, res) => {
     });
 };
 
+// Candidate table uses the same pagination, search and global yard policy.
+const listAvailableContainers = (req, res) => listStoredContainers({ ...req, query: {
+    ...(req.query || {}), membership: "available", visualizationOnly: "false", includeVisualization: "false", unpaginated: "false",
+} }, res);
+const bulkMembership = (req, res) => require("../services/storageLocationService.js").bulk(req, res);
+const listStorageLocations = (req, res) => require("../services/storageLocationService.js").locations(req, res);
+
 module.exports = {
     listStorageContainers,
+    listAvailableContainers,
+    bulkMembership,
+    listStorageLocations,
     listStorageYardAreas,
     getStorageYardSlotMap,
     getStorageYardBlocks,

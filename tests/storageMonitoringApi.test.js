@@ -21,7 +21,7 @@ const loadApi = ({ areas = [], blocks = [], positions = [], occupancy = null } =
         find: () => {
             calls.areaList++;
             const query = {
-                select() { return this; }, sort() { return this; },
+                select() { return this; }, populate() { return this; }, sort() { return this; },
                 async lean() { return areas; },
             };
             return query;
@@ -40,7 +40,7 @@ const loadApi = ({ areas = [], blocks = [], positions = [], occupancy = null } =
             if (filter === undefined) calls.blockList++;
             else calls.findBlocks.push(filter);
             const query = {
-                select() { return this; }, sort() { return this; },
+                select() { return this; }, populate() { return this; }, sort() { return this; },
                 async lean() { return filter ? blocks.filter((block) => String(block.area) === filter.area) : blocks; },
             };
             return query;
@@ -184,11 +184,12 @@ test("storage-list endpoint explicitly disables visualization and unpaginated fl
     assert.equal(calls.tables[0].unpaginated, "false");
 });
 
-test("admin route protects all new endpoints with inventory.view permission", () => {
+test("admin route protects reads with either inventory or storage monitoring view permission, writes require storage edit", () => {
     const routes = fs.readFileSync(path.join(__dirname, "../routes/adminRoutes.js"), "utf8");
-    const lines = routes.split("\n").filter((line) => line.includes('router.get("/storage-monitoring/'));
-    assert.equal(lines.length, 3);
-    assert.ok(lines.every((line) => line.includes('requirePermission)("inventory", "view")')));
+    const lines = [...routes.matchAll(/router\.get\(\s*"\/storage-monitoring\/[^"\n]+"[\s\S]*?\n\);/g)].map(match => match[0]);
+    assert.equal(lines.length, 4);
+    assert.match(routes, /router.post\("\/storage-monitoring\/bulk",.*requirePermission\)\("storageMonitoring", "edit"\)/);
+    assert.ok(lines.every((line) => line.includes('requireAnyPermission)([["inventory", "view"], ["storageMonitoring", "view"]])')));
 });
 
 test("storage list rejects invalid area/block filters before MongoDB casts", async () => {

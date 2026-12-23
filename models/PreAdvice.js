@@ -17,6 +17,8 @@ const documentSchema = new mongoose_1.default.Schema({
     uploadedAt: { type: Date, default: Date.now },
 }, { _id: false });
 const preAdviceSchema = new mongoose_1.default.Schema({
+    // Assigned by admin at approval, never from the client request.
+    yard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true },
     client: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "User", required: true, index: true },
     preAdviceNumber: { type: String, required: true, unique: true, index: true },
     containerNumber: { type: String, required: true, uppercase: true, trim: true, index: true },
@@ -63,4 +65,6 @@ preAdviceSchema.index({ containerNumber: 1, status: 1 });
 preAdviceSchema.index({ status: 1, confirmedAt: -1, createdAt: -1 });
 preAdviceSchema.index({ client: 1, createdAt: -1 });
 preAdviceSchema.index({ plannedBlock: 1, plannedBay: 1, plannedRow: 1, plannedTier: 1, status: 1 });
+preAdviceSchema.add({ unassignedFromYard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true } });
+require("../services/yardAccess.js").applyYardAccess(preAdviceSchema);
 exports.default = mongoose_1.default.model("PreAdvice", preAdviceSchema);

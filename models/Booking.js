@@ -95,6 +95,8 @@ const paymentTransactionSchema = new mongoose_1.default.Schema({
     archivedAt: { type: Date, default: Date.now },
 }, { _id: true });
 const bookingSchema = new mongoose_1.default.Schema({
+    // Assigned by admin at approval, never from the client request.
+    yard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true },
     client: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "User", default: null, index: true },
     recordSource: { type: String, enum: ["client_booking", "admin_manual", "legacy_migration"], default: "client_booking", index: true },
     legacyRegistrationNumber: { type: String, default: "", trim: true, index: true },
@@ -283,6 +285,8 @@ bookingSchema.index({ assignedBlock: 1, assignedBay: 1, assignedRow: 1, assigned
 bookingSchema.index({ containerNumber: 1, status: 1 });
 bookingSchema.index({ status: 1, billingStatus: 1, createdAt: -1 });
 bookingSchema.index({ client: 1, createdAt: -1 });
+bookingSchema.index({ updatedAt: -1, _id: -1 });
+bookingSchema.index({ client: 1, updatedAt: -1, _id: -1 });
 bookingSchema.index({ inDate: 1, status: 1 });
 bookingSchema.index({ status: 1, gateInApprovedAt: -1, storedAt: -1, updatedAt: -1 });
 bookingSchema.index({ status: 1, updatedAt: -1 });
@@ -330,4 +334,10 @@ bookingSchema.pre("validate", function () {
     });
     this.weight = Math.max(Number(this.weight) || 0, 0);
 });
+bookingSchema.add({ unassignedFromYard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true } });
+bookingSchema.add({ storageMonitoringAssigned: { type: Boolean, default: null } });
+bookingSchema.add({ storageLocationHistory: { type: [mongoose_1.default.Schema.Types.Mixed], default: [] } });
+bookingSchema.index({ "storageLocationHistory.fromYard": 1 });
+bookingSchema.index({ "storageLocationHistory.toYard": 1 });
+require("../services/yardAccess.js").applyYardAccess(bookingSchema);
 exports.default = mongoose_1.default.model("Booking", bookingSchema);

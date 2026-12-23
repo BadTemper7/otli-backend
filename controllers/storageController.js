@@ -8,10 +8,11 @@ const {
     STORED_BOOKING_STATUSES,
     STORED_LEGACY_STATUSES,
 } = require("../utils/storageOccupancy.js");
+const { membershipFilter } = require("../services/storageMembership.js");
 const { planStoragePage } = require("../utils/storagePagination.js");
 
 const BOOKING_FIELDS = [
-    "client", "recordSource", "bookingReference", "legacyRegistrationNumber",
+    "yard", "client", "recordSource", "bookingReference", "legacyRegistrationNumber",
     "containerNumber", "containerSize", "containerType", "containerLoadStatus",
     "rateType", "shippingLine", "bookingNumber", "blNumber", "status",
     "assignedArea", "assignedBlock", "assignedBay", "assignedRow", "assignedTier",
@@ -19,7 +20,7 @@ const BOOKING_FIELDS = [
     "outDate", "releasedAt", "gateOutGracePeriodMinutes", "updatedAt", "createdAt",
 ].join(" ");
 const LEGACY_FIELDS = [
-    "client", "containerNumber", "containerSize", "containerType", "containerStatus",
+    "yard", "client", "containerNumber", "containerSize", "containerType", "containerStatus",
     "rateType", "shippingLine", "bookingNumber", "blNumber", "customerName",
     "status", "area", "block", "bay", "row", "tier", "slotNumber",
     "storageStartDate", "updatedAt", "createdAt",
@@ -39,7 +40,7 @@ const safeBooking = (row) => {
     const pendingGateOut = ["gate_out_approved", "gate_out_reversal_requested"].includes(row.status) && !row.releasedAt;
     const isOverstaying = Boolean(pendingGateOut && overstayStart && Date.now() > overstayStart.getTime());
     return {
-        id: strId(row._id), source: "booking", recordSource: row.recordSource || "client_booking",
+        id: strId(row._id), yardId: strId(row.yard), yardName: row.yard?.name || "", source: "booking", recordSource: row.recordSource || "client_booking",
         bookingReference: row.bookingReference || row.legacyRegistrationNumber || "",
         clientName: client.companyName || client.name || "",
         containerNumber: row.containerNumber, containerSize: row.containerSize,
@@ -60,7 +61,7 @@ const safeBooking = (row) => {
     };
 };
 const safeLegacy = (row) => ({
-    id: strId(row._id), source: "pre_advice", recordSource: "pre_advice",
+    id: strId(row._id), yardId: strId(row.yard), yardName: row.yard?.name || "", source: "pre_advice", recordSource: "pre_advice",
     bookingReference: row.bookingNumber || "", clientName: row.client?.companyName || row.client?.name || row.customerName || "",
     containerNumber: row.containerNumber, containerSize: row.containerSize,
     containerType: row.containerType, containerLoadStatus: row.containerStatus,
@@ -96,9 +97,9 @@ const loadVisualization = async ({ areaId, source, requestedLimit, full = false 
     // Only the trusted selected-area route uses full=true. Legacy callers
     // remain bounded, so external flags cannot request an unlimited dump.
     const limit = full ? null : Math.min(Math.max(Math.floor(Number(requestedLimit)) || 5000, 1), 5000);
-    const bookingQuery = Booking.find({ assignedArea: areaId, status: { $in: STORED_BOOKING_STATUSES } })
+    const bookingQuery = Booking.find({ assignedArea: areaId, status: { $in: STORED_BOOKING_STATUSES }, storageMonitoringAssigned: { $ne: false } })
         .select(VIS_BOOKING_FIELDS).populate("client", "name companyName");
-    const legacyQuery = InventoryContainer.find({ area: areaId, status: { $in: STORED_LEGACY_STATUSES } })
+    const legacyQuery = InventoryContainer.find({ area: areaId, status: { $in: STORED_LEGACY_STATUSES }, storageMonitoringAssigned: { $ne: false } })
         .select(VIS_LEGACY_FIELDS).populate("client", "name companyName");
     if (limit !== null) {
         bookingQuery.limit(limit + 1);
@@ -116,14 +117,28 @@ const loadVisualization = async ({ areaId, source, requestedLimit, full = false 
 };
 
 const buildFilters = async (params) => {
-    const booking = { status: { $in: STORED_BOOKING_STATUSES } };
-    const legacy = { status: { $in: STORED_LEGACY_STATUSES } };
+    const available = params.membership === "available";
+    const booking = { $and: [membershipFilter("booking", available)] };
+    const legacy = { $and: [membershipFilter("legacy", available)] };
+    if (available) { booking.yard = { $ne: null }; legacy.yard = { $ne: null }; }
+    if (params.candidateYardId) {
+        const yard = require("../services/yardScope.js").parseYardId(params.candidateYardId);
+        require("../services/yardAccess.js").assertYard(yard);
+        booking.yard = yard; legacy.yard = yard;
+    }
+    if (params.locationAction === "add" && available) {
+        booking.$and = [{ $or: [{ status: "gate_in_approved" }, { status: "stored_in_assigned_area", storageMonitoringAssigned: false }] }];
+        legacy.$and = [{ $or: [{ status: "awaiting_yard_assignment" }, { status: "in_yard", storageMonitoringAssigned: false }] }];
+    }
+    if (["remove", "move"].includes(params.locationAction) && !available) {
+        booking.status = "stored_in_assigned_area"; booking.billingStatus = { $nin: ["payment_submitted", "payment_under_review", "additional_payment_required"] }; legacy.status = "in_yard";
+    }
     if (params.areaId) { booking.assignedArea = params.areaId; legacy.area = params.areaId; }
     if (params.blockId) { booking.assignedBlock = params.blockId; legacy.block = params.blockId; }
     if (params.clientId && params.clientId !== "all") { booking.client = params.clientId; legacy.client = params.clientId; }
     if (params.status && params.status !== "all") {
-        booking.status = STORED_BOOKING_STATUSES.includes(params.status) ? params.status : { $in: [] };
-        legacy.status = STORED_LEGACY_STATUSES.includes(params.status) ? params.status : { $in: [] };
+        booking.status = params.status;
+        legacy.status = params.status;
     }
     const loadStatus = String(params.loadStatus || "").toLowerCase().replace(/^loaded$/, "laden");
     if (["empty", "laden"].includes(loadStatus)) { booking.containerLoadStatus = loadStatus; legacy.containerStatus = loadStatus; }
@@ -161,7 +176,7 @@ const listStoredContainers = async (req, res) => {
     const params = req.query || {};
     // Accept scalar query parameters only; do not allow Express nested-query
     // objects to become MongoDB filter operators.
-    const scalarKeys = ["areaId", "blockId", "clientId", "status", "search", "loadStatus", "rateType", "source", "recordSource", "page", "limit", "pageSize", "visualizationLimit"];
+    const scalarKeys = ["areaId", "blockId", "candidateYardId", "locationAction", "clientId", "status", "search", "loadStatus", "rateType", "source", "recordSource", "page", "limit", "pageSize", "visualizationLimit"];
     if (scalarKeys.some((key) => params[key] != null && typeof params[key] !== "string" && typeof params[key] !== "number")) {
         return res.status(400).json({ success: false, message: "Invalid Storage Monitoring filter parameters." });
     }
@@ -172,6 +187,11 @@ const listStoredContainers = async (req, res) => {
         return res.json({ success: true, storageApiVersion: 6, ...visual });
     }
     const filters = await buildFilters(params);
+    if(params.membership==="available" && params.locationAction==="add"){
+        const ids=await require("../services/yardAccess.js").activeAssignments(req.user);
+        filters.booking.$and.push({yard:{$in:ids}});
+        filters.legacy.$and.push({yard:{$in:ids}});
+    }
     const [bookingTotal, legacyTotal] = await Promise.all([
         source === "legacy" ? 0 : Booking.countDocuments(filters.booking),
         source === "booking" ? 0 : InventoryContainer.countDocuments(filters.legacy),
@@ -185,11 +205,11 @@ const listStoredContainers = async (req, res) => {
     const [bookingRows, legacyRows] = await Promise.all([
         pagination.booking.limit ? Booking.find(filters.booking).select(BOOKING_FIELDS)
             .sort({ updatedAt: -1, _id: -1 }).skip(pagination.booking.skip).limit(pagination.booking.limit)
-            .populate("client", "name companyName")
+            .populate("client", "name companyName").populate("yard", "name code")
             .populate("assignedArea", "name code").populate("assignedBlock", "name code").lean() : [],
         pagination.legacy.limit ? InventoryContainer.find(filters.legacy).select(LEGACY_FIELDS)
             .sort({ createdAt: -1, _id: -1 }).skip(pagination.legacy.skip).limit(pagination.legacy.limit)
-            .populate("client", "name companyName")
+            .populate("client", "name companyName").populate("yard", "name code")
             .populate("area", "name code").populate("block", "name code").lean() : [],
     ]);
     const containers = [...bookingRows.map(safeBooking), ...legacyRows.map(safeLegacy)];

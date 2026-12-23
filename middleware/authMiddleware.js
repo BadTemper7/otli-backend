@@ -29,17 +29,18 @@ const protect = async (req, res, next) => {
     // reporting an Atlas outage as HTTP 401 incorrectly logs out clients.
     let decoded;
     try {
-        decoded = jsonwebtoken_1.default.verify(token, process.env.JWT_SECRET);
+        decoded = jsonwebtoken_1.default.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
     }
     catch (_error) {
         return res.status(401).json({ success: false, message: "Not authorized. Invalid token." });
     }
 
     try {
-        const user = await User_js_1.default.findById(decoded.id);
+        const user = await User_js_1.default.findById(decoded.id).select("+tokenVersion");
         if (!user) {
             return res.status(401).json({ success: false, message: "User not found." });
         }
+        if ((decoded.tokenVersion || 0) !== (user.tokenVersion || 0)) return res.status(401).json({ success: false, message: "Session expired. Please sign in again." });
         if (!canUseToken(user)) {
             return res.status(403).json({ success: false, message: `Account is ${user.status}.` });
         }

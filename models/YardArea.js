@@ -5,6 +5,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 const mongoose_1 = __importDefault(require("mongoose"));
 const yardAreaSchema = new mongoose_1.default.Schema({
+    yard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true, immutable: true },
     name: {
         type: String,
         required: true,
@@ -37,6 +38,7 @@ const yardAreaSchema = new mongoose_1.default.Schema({
         enum: [20, 40],
         default: 20,
     },
+    utilizationCapacityTeu: { type: Number, default: null, min: 1, validate: v => v == null || Number.isSafeInteger(v) },
     capacityTeu: {
         type: Number,
         default: 1,
@@ -82,4 +84,6 @@ yardAreaSchema.pre("validate", function () {
     this.capacityTeu = Math.min(requestedCapacity, boxCount);
     this.sortOrder = Number(this.sortOrder) || 0;
 });
+yardAreaSchema.add({ unassignedFromYard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true } });
+require("../services/yardAccess.js").applyYardAccess(yardAreaSchema);
 exports.default = mongoose_1.default.model("YardArea", yardAreaSchema);

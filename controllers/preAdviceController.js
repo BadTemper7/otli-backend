@@ -21,6 +21,7 @@ const documentLabels = {
     otherDocument: "Other Document",
 };
 const requiredDocumentFields = ["deliveryOrder"];
+const { resolveApprovalYard, yardIdOf } = require("../services/yardScope.js");
 const normalizeContainerNumber = (value = "") => {
     return String(value).toUpperCase().replace(/[^A-Z0-9]/g, "").trim();
 };
@@ -136,6 +137,7 @@ const safePreAdvice = (preAdvice) => {
     const plannedBlock = doc.plannedBlock || null;
     return {
         id: String(doc._id),
+        yardId: yardIdOf(doc.yard), yardName: doc.yard?.name || "",
         preAdviceNumber: doc.preAdviceNumber,
         client: client?._id ? String(client._id) : String(doc.client),
         clientName: client.companyName || client.name || "",
@@ -179,11 +181,12 @@ const safePreAdvice = (preAdvice) => {
 };
 const populatePreAdvice = (query) => {
     return query
-        .populate("client", "name email companyName companyMarket")
+         .populate("client", "name email companyName companyMarket")
+        .populate("yard", "name code")
         .populate("plannedArea", "name code")
         .populate("plannedBlock", "name code");
 };
-const validateYardPlan = async ({ areaId, blockId, bay, row, tier, containerSize, preAdviceId }) => {
+const validateYardPlan = async ({ areaId, blockId, bay, row, tier, containerSize, preAdviceId, yard, requestedYardId }) => {
     if (!areaId) {
         const error = new Error("Select yard area before confirming the pre-advice.");
         error.statusCode = 400;
@@ -195,6 +198,7 @@ const validateYardPlan = async ({ areaId, blockId, bay, row, tier, containerSize
         error.statusCode = 404;
         throw error;
     }
+    const assignmentYard = await resolveApprovalYard({ requestedYardId, areaYard: area.yard, lockedYard: yard });
     if (area.status !== "active") {
         const error = new Error("Only active yard areas can be selected for pre-advice approval.");
         error.statusCode = 400;
@@ -254,6 +258,7 @@ const validateYardPlan = async ({ areaId, blockId, bay, row, tier, containerSize
     }
     const slotNumber = `${block.code}-B${nextBay}-R${nextRow}-T${nextTier}`;
     return {
+        yard: assignmentYard,
         area,
         block,
         bay: nextBay,
@@ -307,6 +312,7 @@ const createClientPreAdvice = async (req, res) => {
     const preAdviceNumber = await buildSequenceNumber("PA", PreAdvice_js_1.default, "preAdviceNumber");
     const qrCodeValue = `OTLI:${preAdviceNumber}:${normalizedContainer}`;
     const preAdvice = await PreAdvice_js_1.default.create({
+        yard: null,
         client: req.user._id,
         preAdviceNumber,
         containerNumber: normalizedContainer,
@@ -352,21 +358,10 @@ const confirmPreAdvice = async (req, res) => {
     if (!["submitted", "pending_admin_confirmation", "rejected", "confirmed"].includes(preAdvice.status)) {
         return res.status(400).json({ success: false, message: `Pre-advice cannot be confirmed from ${preAdvice.status} status.` });
     }
-    let plan;
-    try {
-        plan = await validateYardPlan({
-            areaId: req.body.areaId,
-            blockId: req.body.blockId,
-            bay: req.body.bay,
-            row: req.body.row,
-            tier: req.body.tier,
-            containerSize: preAdvice.containerSize,
-            preAdviceId: preAdvice._id,
-        });
-    }
-    catch (error) {
-        return handleValidationError(error, res);
-    }
+    if (preAdvice.status === "confirmed" && !yardIdOf(preAdvice.yard)) return res.status(409).json({ success: false, message: "Existing confirmed pre-advice has no yard. Complete the yard migration first." });
+    if (preAdvice.status === "confirmed") return res.status(409).json({success:false,message:"This pre-advice is already confirmed."});
+    if (req.body?.areaId || req.body?.blockId || req.body?.plannedArea || req.body?.plannedBlock) return res.status(400).json({success:false,message:"Assign the block and slot in Storage Monitoring after Gate-In."});
+    const receivingYard = await require("../services/yardScope.js").resolveNewYard(req.body?.yardId || yardIdOf(preAdvice.yard));
     if (!preAdvice.bookingNumber) {
         preAdvice.bookingNumber = await (0, bookingNumber_js_1.buildBookingNumber)();
     }
@@ -375,19 +370,21 @@ const confirmPreAdvice = async (req, res) => {
     preAdvice.confirmedAt = new Date();
     preAdvice.rejectedAt = null;
     preAdvice.reviewedBy = req.user._id;
-    preAdvice.plannedArea = plan.area._id;
-    preAdvice.plannedBlock = plan.block._id;
-    preAdvice.plannedBay = plan.bay;
-    preAdvice.plannedRow = plan.row;
-    preAdvice.plannedTier = plan.tier;
-    preAdvice.plannedSlotNumber = plan.slotNumber;
-    preAdvice.plannedAt = new Date();
-    preAdvice.plannedBy = req.user._id;
+    preAdvice.yard = receivingYard._id;
+    preAdvice.plannedArea = null;
+    preAdvice.plannedBlock = null;
+    preAdvice.plannedBay = 1;
+    preAdvice.plannedRow = 1;
+    preAdvice.plannedTier = 1;
+    preAdvice.plannedSlotNumber = "";
+    preAdvice.plannedAt = null;
+    preAdvice.plannedBy = null;
     if (req.body.gateAppointmentAt) {
         preAdvice.gateAppointmentAt = req.body.gateAppointmentAt;
     }
     await preAdvice.save();
     await preAdvice.populate("client", "name email companyName");
+    await preAdvice.populate("yard", "name code address");
     await preAdvice.populate("plannedArea", "name code");
     await preAdvice.populate("plannedBlock", "name code");
     const payload = safePreAdvice(preAdvice);
@@ -397,14 +394,14 @@ const confirmPreAdvice = async (req, res) => {
         recipient: preAdvice.client?._id || preAdvice.client,
         type: "pre_advice_confirmed",
         title: "Pre-advice confirmed",
-        message: "Your pre-advice was confirmed and a yard location was assigned. The container can now proceed to Gate-In.",
+        message: "Your pre-advice was confirmed for the receiving yard. The container can now proceed to Gate-In.",
         bookingReference: preAdvice.bookingNumber || "",
         containerNumber: preAdvice.containerNumber || "",
         actionPath: "/booking-history",
     });
     return res.json({
         success: true,
-        message: "Pre-advice confirmed with yard location. Container can now proceed to Gate-In.",
+        message: "Pre-advice confirmed. Container can now proceed to Gate-In.",
         preAdvice: payload,
     });
 };
@@ -485,8 +482,8 @@ const completeGateIn = async (req, res) => {
     if (preAdvice.status !== "confirmed") {
         return res.status(400).json({ success: false, message: "Only confirmed pre-advice can be used for Gate-In." });
     }
-    if (!preAdvice.plannedArea || !preAdvice.plannedBlock) {
-        return res.status(400).json({ success: false, message: "This pre-advice has no approved yard location. Confirm it with area and block first." });
+    if (!yardIdOf(preAdvice.yard)) {
+        return res.status(400).json({ success: false, message: "This pre-advice has no approved receiving yard." });
     }
     const normalizedActual = normalizeContainerNumber(actualContainerNumber || preAdvice.containerNumber);
     if (normalizedActual !== preAdvice.containerNumber) {
@@ -501,6 +498,7 @@ const completeGateIn = async (req, res) => {
     }
     const gateInNumber = await buildSequenceNumber("GI", GateInRecord_js_1.default, "gateInNumber");
     const gateIn = await GateInRecord_js_1.default.create({
+        yard: yardIdOf(preAdvice.yard),
         preAdvice: preAdvice._id,
         client: preAdvice.client?._id || preAdvice.client,
         gateInNumber,
@@ -518,6 +516,7 @@ const completeGateIn = async (req, res) => {
         encodedBy: req.user._id,
     });
     const inventoryContainer = await InventoryContainer_js_1.default.create({
+        yard: yardIdOf(preAdvice.yard),
         preAdvice: preAdvice._id,
         gateIn: gateIn._id,
         client: preAdvice.client?._id || preAdvice.client,
@@ -530,20 +529,21 @@ const completeGateIn = async (req, res) => {
         bookingNumber: preAdvice.bookingNumber,
         blNumber: preAdvice.blNumber,
         customerName: preAdvice.client?.companyName || preAdvice.client?.name || "",
-        status: "in_yard",
-        area: preAdvice.plannedArea?._id || preAdvice.plannedArea,
-        block: preAdvice.plannedBlock?._id || preAdvice.plannedBlock,
-        bay: preAdvice.plannedBay || 1,
-        row: preAdvice.plannedRow || 1,
-        tier: preAdvice.plannedTier || 1,
-        slotNumber: preAdvice.plannedSlotNumber || "",
+        status: "awaiting_yard_assignment",
+        storageMonitoringAssigned: false,
+        area: null,
+        block: null,
+        bay: 1,
+        row: 1,
+        tier: 1,
+        slotNumber: "",
         storageStartDate: new Date(),
         containerCondition: containerCondition || "Good",
         truckPlateNumber,
         driverName,
         damageRemarks: damageRemarks || "",
-        assignedAt: new Date(),
-        assignedBy: preAdvice.plannedBy || req.user._id,
+        assignedAt: null,
+        assignedBy: null,
     });
     preAdvice.status = "used_for_gate_in";
     await preAdvice.save();
@@ -573,14 +573,14 @@ const completeGateIn = async (req, res) => {
         recipient: preAdvice.client?._id || preAdvice.client,
         type: "gate_in_completed",
         title: "Gate-In completed",
-        message: "Your container passed Gate-In and was placed in its approved yard location.",
+        message: "Your container passed Gate-In and is awaiting location assignment in Storage Monitoring.",
         bookingReference: preAdvice.bookingNumber || "",
         containerNumber: preAdvice.containerNumber || "",
         actionPath: "/booking-history",
     });
     return res.status(201).json({
         success: true,
-        message: "Gate-In completed. Container was automatically placed in the approved yard location.",
+        message: "Gate-In completed. Container is awaiting storage location assignment.",
         gateIn: gateInPayload,
         inventoryContainer: inventoryPayload,
     });
