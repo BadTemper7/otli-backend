@@ -339,5 +339,5 @@ bookingSchema.add({ storageMonitoringAssigned: { type: Boolean, default: null } 
 bookingSchema.add({ storageLocationHistory: { type: [mongoose_1.default.Schema.Types.Mixed], default: [] } });
 bookingSchema.index({ "storageLocationHistory.fromYard": 1 });
 bookingSchema.index({ "storageLocationHistory.toYard": 1 });
-require("../services/yardAccess.js").applyYardAccess(bookingSchema);
+require("../services/yardAccess.js").applyYardAccess(bookingSchema, false, "Booking");
 exports.default = mongoose_1.default.model("Booking", bookingSchema);

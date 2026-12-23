@@ -1,7 +1,7 @@
 "use strict";
 // Request-local enforcement shared by operational queries, aggregations and writes.
 const { AsyncLocalStorage } = require("node:async_hooks");
-const { invalid, parseYardId } = require("./yardScope.js");
+const { invalid, parseYardId, awaitingYardQuery } = require("./yardScope.js");
 const context = new AsyncLocalStorage();
 const idOf = value => String(value?._id || value || "");
 const current = () => context.getStore();
@@ -78,8 +78,15 @@ function scopePipeline(pipeline, filter) {
     }
   }
 }
-function applyYardAccess(schema, indirect = false) {
-  const filterFor = () => indirect ? blockFilter() : yardFilter();
+// Client requests have no yard until an admin approves them, so staff with at
+// least one active yard must see them alongside their own yards' records.
+// A specific yard selection ($in is absent) stays strictly limited to that yard.
+function withAwaiting(filter, modelName) {
+  const awaiting = modelName && filter.yard?.$in?.length ? awaitingYardQuery(modelName) : null;
+  return awaiting ? { $or: [filter, awaiting] } : filter;
+}
+function applyYardAccess(schema, indirect = false, requestModel = "") {
+  const filterFor = () => indirect ? blockFilter() : withAwaiting(yardFilter(), requestModel);
   // Includes findById (findOne), counts, updates, deletes and distinct where supported.
   schema.pre(["find", "findOne", "countDocuments", "distinct", "updateOne", "updateMany", "findOneAndUpdate", "findOneAndDelete", "deleteOne", "deleteMany", "replaceOne", "findOneAndReplace"], async function () {
     const filter = await filterFor();

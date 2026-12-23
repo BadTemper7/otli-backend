@@ -45,12 +45,20 @@ function bookingYardScope(raw, ObjectId) {
 }
 // No physical assignment is expected for requests awaiting an admin decision.
 // Historical operational records and every other collection must have a yard.
-function unassignedYardQuery(name) {
-  const conditions = name === "Booking"
+function awaitingConditions(name) {
+  return name === "Booking"
     ? { status: { $in: ["pending_admin_approval", "rejected", "cancelled"] }, assignedArea: null, assignedBlock: null }
     : name === "PreAdvice"
       ? { status: { $in: ["draft", "submitted", "pending_admin_confirmation", "rejected", "cancelled"] }, plannedArea: null, plannedBlock: null }
       : null;
+}
+// Requests nobody has assigned yet. Records orphaned by a removed yard are excluded.
+function awaitingYardQuery(name) {
+  const conditions = awaitingConditions(name);
+  return conditions ? { yard: null, unassignedFromYard: null, ...conditions } : null;
+}
+function unassignedYardQuery(name) {
+  const conditions = awaitingConditions(name);
   return conditions ? { yard: null, unassignedFromYard: null, $nor: [conditions] } : { yard: null, unassignedFromYard: null };
 }
 // The previous multi-yard patch allowed a provisional client-selected yard.
@@ -61,4 +69,4 @@ function provisionalYardQuery(name) {
   if (name === "PreAdvice") return { yard: { $ne: null }, status: { $in: ["draft", "submitted", "pending_admin_confirmation"] }, plannedArea: null, plannedBlock: null };
   return null;
 }
-module.exports = { invalid, yardIdOf, parseYardId, yardScope, bookingYardScope, assertSameYard, resolveNewYard, resolveApprovalYard, unassignedYardQuery, provisionalYardQuery };
+module.exports = { invalid, yardIdOf, parseYardId, yardScope, bookingYardScope, assertSameYard, resolveNewYard, resolveApprovalYard, awaitingYardQuery, unassignedYardQuery, provisionalYardQuery };

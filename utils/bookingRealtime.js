@@ -18,7 +18,7 @@ async function persistBookingRequestAlerts(event, booking) {
     try {
         const candidates = await User.find({ userType: "admin", status: "active" }).select("_id userType status role permissions assignedYards").lean();
         const yard = String(booking.yard?._id || booking.yard || booking.yardId || "");
-        const recipients = candidates.filter(user => canViewModule(user, config.module) && (user.role === "super_admin" || (yard && (user.assignedYards || []).some(id => String(id) === yard))));
+        const recipients = candidates.filter(user => canViewModule(user, config.module) && (user.role === "super_admin" || (user.assignedYards || []).some(id => !yard || String(id) === yard)));
         const reference = booking.bookingReference || booking.bookingNumber || "";
         // Bounded batches avoid creating unbounded database concurrency.
         for (let offset = 0; offset < recipients.length; offset += 20) {
